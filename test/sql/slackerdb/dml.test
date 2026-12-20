@@ -1,0 +1,131 @@
+# name: test/sql/slackerdb/dml.test
+# description: UPDATE and DELETE through the rowid of slackerdb, inside and outside transactions
+# group: [slackerdb]
+
+require slackerdb
+
+require-env SLACKERDB_TEST_DSN
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS s (TYPE slackerdb)
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE IF EXISTS slt_dml')
+
+statement ok
+CALL slackerdb_execute('s', 'CREATE TABLE slt_dml(id INTEGER, v VARCHAR)')
+
+statement ok
+CALL slackerdb_clear_cache()
+
+statement ok
+INSERT INTO s.main.slt_dml SELECT i, 'v' || i FROM range(10000) t(i)
+
+# r: the same database with the remote pushdown off, so that UPDATE and DELETE are planned in DuckDB and
+# identify the rows by their rowid (the setting applies to the databases attached after it)
+statement ok
+SET slackerdb_enable_remote_pushdown = false
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS r (TYPE slackerdb)
+
+statement ok
+SET slackerdb_enable_remote_pushdown = true
+
+query II
+EXPLAIN UPDATE r.main.slt_dml SET v = v || '!' WHERE id % 2 = 0
+----
+physical_plan	<REGEX>:.*Pg Update.*
+
+query I
+UPDATE r.main.slt_dml SET v = v || '!' WHERE id % 2 = 0
+----
+5000
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v LIKE '%!') FROM r.main.slt_dml
+----
+10000	5000
+
+# a delete of more rows than one batch (the rowid list is flushed every ~3000 characters)
+query I
+DELETE FROM r.main.slt_dml WHERE id >= 5000
+----
+5000
+
+query III
+SELECT count(*), min(id), max(id) FROM r.main.slt_dml
+----
+5000	0	4999
+
+query I
+DELETE FROM r.main.slt_dml WHERE id < 0
+----
+0
+
+# the table of the new values is dropped after the UPDATE
+query I
+SELECT count(*) FROM slackerdb_query('s', $$SELECT table_name FROM duckdb_tables() WHERE temporary AND table_name LIKE 'update_data_%'$$)
+----
+0
+
+# several statements in one transaction, then a rollback
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM r.main.slt_dml WHERE id < 100
+
+statement ok
+UPDATE r.main.slt_dml SET v = 'changed' WHERE id BETWEEN 100 AND 199
+
+query I
+SELECT count(*) FROM r.main.slt_dml WHERE v = 'changed'
+----
+100
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v = 'changed') FROM r.main.slt_dml
+----
+5000	0
+
+# and a commit
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM r.main.slt_dml WHERE id < 100
+
+statement ok
+UPDATE r.main.slt_dml SET v = 'changed' WHERE id BETWEEN 100 AND 199
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*), count(*) FILTER (WHERE v = 'changed') FROM r.main.slt_dml
+----
+4900	100
+
+# the same statements pushed down as a whole
+
+query I
+UPDATE s.main.slt_dml SET v = 'pushed' WHERE id = 300
+----
+1
+
+query I
+DELETE FROM s.main.slt_dml WHERE id = 301
+----
+1
+
+query I
+SELECT count(*) FROM s.main.slt_dml
+----
+4899
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE slt_dml')

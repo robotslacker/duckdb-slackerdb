@@ -1,0 +1,238 @@
+#include "storage/postgres_update.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/logical_operator.hpp"
+
+#include "storage/postgres_table_entry.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
+#include "storage/postgres_catalog.hpp"
+#include "storage/postgres_transaction.hpp"
+#include "postgres_connection.hpp"
+#include "duckdb/common/types/uuid.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+
+namespace duckdb {
+
+PostgresUpdate::PostgresUpdate(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table,
+                               vector<PhysicalIndex> columns_p, vector<unique_ptr<Expression>> expressions_p)
+    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1), table(table),
+      columns(std::move(columns_p)), expressions(std::move(expressions_p)) {
+}
+
+//===--------------------------------------------------------------------===//
+// States
+//===--------------------------------------------------------------------===//
+class PostgresUpdateGlobalState : public GlobalSinkState {
+public:
+	explicit PostgresUpdateGlobalState(PostgresTableEntry &table) : table(table), update_count(0) {
+	}
+
+	PostgresTableEntry &table;
+	PostgresCopyState copy_state;
+	DataChunk insert_chunk;
+	DataChunk varchar_chunk;
+	string update_sql;
+	string update_table_name;
+	idx_t update_count;
+	bool copy_is_active = false;
+
+	void FinishCopyTo(ClientContext &context, PostgresConnection &connection) {
+		if (!copy_is_active) {
+			return;
+		}
+		connection.FinishCopyTo(context, copy_state);
+		copy_is_active = false;
+	}
+};
+
+string CreateUpdateTable(const string &name, PostgresTableEntry &table, const vector<PhysicalIndex> &index) {
+	string result;
+	// SLACKERDB: DuckDB has neither LOCAL TEMPORARY nor ON COMMIT DROP. The table is dropped after the UPDATE
+	// (see Finalize), and a failed statement rolls its creation back with the transaction
+	result = "CREATE TEMPORARY TABLE " + PostgresUtils::QuotePostgresIdentifier(name);
+	result += "(";
+	for (idx_t i = 0; i < index.size(); i++) {
+		auto &column_name = table.postgres_names[index[i].index];
+		auto &col = table.GetColumn(LogicalIndex(index[i].index));
+		result += PostgresUtils::WriteIdentifier(column_name);
+		result += " ";
+		result += PostgresUtils::TypeToString(col.GetType());
+		result += ", ";
+	}
+	result += "__row_id BIGINT";
+	if (table.HasTableOidRowId()) {
+		result += ", __table_oid OID";
+	}
+	result += ");";
+	return result;
+}
+
+string GetUpdateSQL(const string &name, PostgresTableEntry &table, const vector<PhysicalIndex> &index) {
+	string result;
+	result = "UPDATE ";
+	result += PostgresUtils::WriteIdentifier(table.schema.name.GetIdentifierName()) + ".";
+	result += PostgresUtils::WriteIdentifier(table.name.GetIdentifierName());
+	result += " SET ";
+	for (idx_t i = 0; i < index.size(); i++) {
+		if (i > 0) {
+			result += ", ";
+		}
+		auto &column_name = table.postgres_names[index[i].index];
+		result += PostgresUtils::WriteIdentifier(column_name);
+		result += " = ";
+		result += PostgresUtils::WriteIdentifier(name);
+		result += ".";
+		result += PostgresUtils::WriteIdentifier(column_name);
+	}
+	result += " FROM " + PostgresUtils::QuotePostgresIdentifier(name);
+	result += " WHERE ";
+	result += PostgresUtils::WriteIdentifier(table.name.GetIdentifierName());
+	// SLACKERDB: the row id is the DuckDB rowid of the row in slackerdb
+	result += ".rowid=";
+	result += PostgresUtils::QuotePostgresIdentifier(name);
+	result += ".__row_id";
+	if (table.HasTableOidRowId()) {
+		// a ctid is the position of a row in the table that stores it: the table can be a partition or a child
+		result += " AND ";
+		result += PostgresUtils::WriteIdentifier(table.name.GetIdentifierName());
+		result += ".tableoid=";
+		result += PostgresUtils::QuotePostgresIdentifier(name);
+		result += ".__table_oid";
+	}
+	return result;
+}
+
+unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &context) const {
+	auto &postgres_table = table.Cast<PostgresTableEntry>();
+
+	auto &transaction = PostgresTransaction::Get(context, postgres_table.catalog);
+	auto result = make_uniq<PostgresUpdateGlobalState>(postgres_table);
+	auto &connection = transaction.GetConnection();
+	// create a temporary table to stream the update data into
+	result->update_table_name = "update_data_" + UUID::ToString(UUID::GenerateRandomUUID());
+	connection.Execute(context, CreateUpdateTable(result->update_table_name, postgres_table, columns));
+	// generate the final UPDATE sql
+	result->update_sql = GetUpdateSQL(result->update_table_name, postgres_table, columns);
+	// initialize the insertion chunk
+	vector<LogicalType> insert_types;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		auto &col = table.GetColumn(LogicalIndex(columns[i].index));
+		insert_types.push_back(col.GetType());
+	}
+	insert_types.push_back(LogicalType::BIGINT);
+	if (postgres_table.HasTableOidRowId()) {
+		insert_types.push_back(LogicalType::BIGINT);
+	}
+	result->insert_chunk.Initialize(context, insert_types);
+	return std::move(result);
+}
+
+//===--------------------------------------------------------------------===//
+// Sink
+//===--------------------------------------------------------------------===//
+SinkResultType PostgresUpdate::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
+	auto &gstate = input.global_state.Cast<PostgresUpdateGlobalState>();
+
+	chunk.Flatten();
+	// reference the data columns directly
+	for (idx_t i = 0; i < expressions.size(); i++) {
+		// Default expression, set to the default value of the column.
+		if (expressions[i]->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
+			throw BinderException("SET DEFAULT is not yet supported for updates of a Postgres table");
+		}
+
+		D_ASSERT(expressions[i]->GetExpressionType() == ExpressionType::BOUND_REF);
+		auto &binding = expressions[i]->Cast<BoundReferenceExpression>();
+		gstate.insert_chunk.data[i].Reference(chunk.data[binding.Index()]);
+	}
+	// the row id columns are the last columns of the chunk, in the order of PostgresTableEntry::GetRowIdColumns
+	idx_t row_id_count = gstate.table.HasTableOidRowId() ? 2 : 1;
+	if (chunk.ColumnCount() < row_id_count || gstate.insert_chunk.ColumnCount() != expressions.size() + row_id_count) {
+		throw InternalException("UPDATE of a Postgres table: the row id columns are not in the plan");
+	}
+	idx_t row_id_index = chunk.ColumnCount() - row_id_count;
+	if (row_id_count > 1) {
+		gstate.insert_chunk.data[expressions.size() + 1].Reference(chunk.data[row_id_index + 1]);
+	}
+	// SLACKERDB: the row id is the rowid of slackerdb as it is (not an encoded ctid)
+	gstate.insert_chunk.data[expressions.size()].Reference(chunk.data[row_id_index]);
+	gstate.insert_chunk.SetChildCardinality(chunk.size());
+
+	auto &transaction = PostgresTransaction::Get(context.client, gstate.table.catalog);
+	auto &connection = transaction.GetConnection();
+	if (!gstate.copy_is_active) {
+		// begin the COPY TO
+		string schema_name;
+		vector<string> column_names;
+		connection.BeginCopyTo(context.client, gstate.copy_state, PostgresCopyFormat::TEXT, schema_name,
+		                       gstate.update_table_name, column_names);
+		gstate.copy_is_active = true;
+	}
+	connection.CopyChunk(context.client, gstate.copy_state, gstate.insert_chunk, gstate.varchar_chunk);
+	if (!keep_copy_alive) {
+		gstate.FinishCopyTo(context.client, connection);
+	}
+	gstate.update_count += chunk.size();
+	return SinkResultType::NEED_MORE_INPUT;
+}
+
+//===--------------------------------------------------------------------===//
+// Finalize
+//===--------------------------------------------------------------------===//
+SinkFinalizeType PostgresUpdate::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+                                          OperatorSinkFinalizeInput &input) const {
+	auto &gstate = input.global_state.Cast<PostgresUpdateGlobalState>();
+	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
+	auto &connection = transaction.GetConnection();
+	gstate.FinishCopyTo(context, connection);
+	// merge the update_info table into the actual table (i.e. perform the actual update)
+	auto result = connection.Query(context, gstate.update_sql);
+	gstate.table.VerifyAffectedRows("UPDATE", result->AffectedRows(), gstate.update_count);
+	// SLACKERDB: no ON COMMIT DROP, drop the table of the new values here
+	connection.Execute(context, "DROP TABLE IF EXISTS " + PostgresUtils::QuotePostgresIdentifier(gstate.update_table_name));
+	return SinkFinalizeType::READY;
+}
+
+//===--------------------------------------------------------------------===//
+// GetData
+//===--------------------------------------------------------------------===//
+SourceResultType PostgresUpdate::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
+                                                 OperatorSourceInput &input) const {
+	auto &insert_gstate = sink_state->Cast<PostgresUpdateGlobalState>();
+	chunk.SetChildCardinality(1);
+	chunk.data[0].SetValue(0, Value::BIGINT(insert_gstate.update_count));
+
+	return SourceResultType::FINISHED;
+}
+
+//===--------------------------------------------------------------------===//
+// Helpers
+//===--------------------------------------------------------------------===//
+string PostgresUpdate::GetName() const {
+	return "PG_UPDATE";
+}
+
+InsertionOrderPreservingMap<string> PostgresUpdate::ParamsToString() const {
+	InsertionOrderPreservingMap<string> result;
+	result["Table Name"] = table.name.GetIdentifierName();
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// Plan
+//===--------------------------------------------------------------------===//
+PhysicalOperator &PostgresCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
+                                              PhysicalOperator &plan) {
+	if (op.return_chunk) {
+		throw BinderException("RETURNING clause not yet supported for updates of a Postgres table");
+	}
+
+	op.table.Cast<PostgresTableEntry>().VerifyRowIdUsable("UPDATE");
+	PostgresCatalog::MaterializePostgresScans(plan);
+	auto &update = planner.Make<PostgresUpdate>(op, op.table, std::move(op.columns), std::move(op.expressions));
+	update.children.push_back(plan);
+	return update;
+}
+
+} // namespace duckdb

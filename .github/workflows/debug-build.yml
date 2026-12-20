@@ -1,0 +1,66 @@
+name: Debug build
+# An extension built with debug info, on demand, on Linux x86-64. Release
+# builds carry none: run this when a crash has to be read frame by frame,
+# load the artifact into the process under investigation, and take the dump.
+on:
+  workflow_dispatch:
+    inputs:
+      duckdb_ref:
+        description: "DuckDB tag, branch or commit to build against; the default is the pinned v2.0.1 commit"
+        required: true
+        default: "8d78114e90a53823803660bf821f6073ac87da8c"
+      duckdb_tag:
+        description: "Version string the build stamps, which the CLI loading it must report"
+        required: true
+        default: "v2.0.1"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.duckdb_ref }} with debug info
+    runs-on: ubuntu-latest
+    # The extension compiles DuckDB itself; a cold build is most of an hour.
+    timeout-minutes: 180
+    env:
+      GEN: ninja
+      # The checkout below is by ref, so `git describe` has no tag to read:
+      # stamp the version string explicitly, since a loadable is refused by
+      # any DuckDB reporting a different one.
+      OVERRIDE_GIT_DESCRIBE: ${{ inputs.duckdb_tag }}
+      VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Check out the requested DuckDB
+        run: |
+          cd duckdb
+          git fetch --depth 1 origin "${{ inputs.duckdb_ref }}"
+          git checkout FETCH_HEAD
+
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build ccache
+
+      # The vcpkg release extension-ci-tools 71304ce builds with (libpq, openssl).
+      - name: Set up vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          git -C vcpkg checkout cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      # RelWithDebInfo, so DuckDB's and the extension's frames are nameable.
+      - name: Build
+        run: make reldebug
+
+      - name: Name the artifact after what produced it
+        id: name
+        run: |
+          duckdb_commit=$(git -C duckdb rev-parse --short=12 HEAD)
+          echo "name=slackerdb-${duckdb_commit}-debug-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: build/reldebug/extension/slackerdb/slackerdb.duckdb_extension

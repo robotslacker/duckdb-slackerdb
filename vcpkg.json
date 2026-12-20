@@ -1,0 +1,10 @@
+{
+  "dependencies": [
+    "libpq"
+  ],
+  "vcpkg-configuration": {
+    "overlay-ports": [
+      "./vcpkg_ports"
+    ]
+  }
+}

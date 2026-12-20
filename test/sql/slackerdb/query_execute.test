@@ -1,0 +1,31 @@
+# name: test/sql/slackerdb/query_execute.test
+# description: slackerdb_query and slackerdb_execute; the postgres_* names are not registered
+# group: [slackerdb]
+
+require slackerdb
+
+require-env SLACKERDB_TEST_DSN
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS s (TYPE slackerdb)
+
+statement ok
+CALL slackerdb_execute('s', 'CREATE OR REPLACE TABLE slt_q AS SELECT range AS id FROM range(5)')
+
+query I
+SELECT sum(id) FROM slackerdb_query('s', 'SELECT id FROM slt_q')
+----
+10
+
+query I
+SELECT * FROM slackerdb_query('s', 'SELECT 42 AS x')
+----
+42
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT 42')
+----
+postgres_query
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE slt_q')

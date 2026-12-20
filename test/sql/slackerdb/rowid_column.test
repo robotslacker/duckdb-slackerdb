@@ -1,0 +1,57 @@
+# name: test/sql/slackerdb/rowid_column.test
+# description: a table with a column named rowid cannot be updated or deleted by rowid
+# group: [slackerdb]
+
+require slackerdb
+
+require-env SLACKERDB_TEST_DSN
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS s (TYPE slackerdb)
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE IF EXISTS slt_rowid')
+
+statement ok
+CALL slackerdb_execute('s', 'CREATE TABLE slt_rowid("rowid" INTEGER, v VARCHAR)')
+
+statement ok
+CALL slackerdb_execute('s', $$INSERT INTO slt_rowid VALUES (1, 'a')$$)
+
+statement ok
+CALL slackerdb_clear_cache()
+
+# r: the same database with the remote pushdown off, so that UPDATE and DELETE are planned in DuckDB and
+# identify the rows by their rowid (the setting applies to the databases attached after it)
+statement ok
+SET slackerdb_enable_remote_pushdown = false
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS r (TYPE slackerdb)
+
+statement ok
+SET slackerdb_enable_remote_pushdown = true
+
+statement error
+UPDATE r.main.slt_rowid SET v = 'b'
+----
+has a column named "rowid"
+
+statement error
+DELETE FROM r.main.slt_rowid
+----
+has a column named "rowid"
+
+query I
+SELECT count(*) FROM s.main.slt_rowid
+----
+1
+
+# pushed down as a whole, the statement needs no rowid
+query I
+UPDATE s.main.slt_rowid SET v = 'b'
+----
+1
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE slt_rowid')

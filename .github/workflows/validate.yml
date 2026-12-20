@@ -1,0 +1,71 @@
+name: Validate
+# Loads one platform's build from a run into the official DuckDB CLI of the
+# release it was built for, on a runner of that platform, and runs the smoke
+# script. Started by hand, or called by Build.
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platform to validate"
+        required: true
+        type: choice
+        options: [linux_amd64, linux_arm64, osx_arm64, windows_amd64]
+      source_run_id:
+        description: "Run whose artifacts to validate"
+        required: true
+        type: string
+      duckdb_versions:
+        description: "JSON array of the DuckDB releases that run built"
+        required: true
+        default: '["v2.0.1"]'
+        type: string
+      ref:
+        description: "Commit the run built; empty uses the branch the run was started from"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      duckdb_versions:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  validate:
+    name: Validate ${{ matrix.duckdb_version }} on ${{ inputs.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        duckdb_version: ${{ fromJson(inputs.duckdb_versions) }}
+    runs-on: ${{ fromJson('{"linux_amd64":"ubuntu-24.04","linux_arm64":"ubuntu-24.04-arm","osx_arm64":"macos-15","windows_amd64":"windows-2025"}')[inputs.platform] }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: slackerdb-${{ matrix.duckdb_version }}-extension-${{ inputs.platform }}
+          path: artifact
+          run-id: ${{ inputs.source_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/cache@v6
+        with:
+          path: .cache/duckdb-cli
+          key: duckdb-cli-${{ inputs.platform }}-${{ matrix.duckdb_version }}
+      - run: >-
+          scripts/validate-artifact.sh
+          ${{ matrix.duckdb_version }} ${{ inputs.platform }}
+          artifact/slackerdb.duckdb_extension

@@ -1,0 +1,5 @@
+# The DuckDB releases slackerdb builds a loadable extension for, newest first,
+# one per line. A C++ extension carries the exact DuckDB version string in its
+# metadata and DuckDB refuses any other, so every release is built separately.
+# The first line is the version the submodules are pinned at.
+v2.0.1

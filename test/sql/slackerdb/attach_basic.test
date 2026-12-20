@@ -1,0 +1,61 @@
+# name: test/sql/slackerdb/attach_basic.test
+# description: ATTACH (TYPE slackerdb), catalog and types
+# group: [slackerdb]
+
+require slackerdb
+
+require-env SLACKERDB_TEST_DSN
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS s (TYPE slackerdb)
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE IF EXISTS slt_types')
+
+statement ok
+CALL slackerdb_execute('s', 'CREATE TABLE slt_types(bo BOOLEAN, si SMALLINT, i INTEGER, bi BIGINT, d DECIMAL(10,2), f FLOAT, db DOUBLE, v VARCHAR, dt DATE, ts TIMESTAMP, u UUID, bl BLOB)')
+
+statement ok
+CALL slackerdb_clear_cache()
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE s.main.slt_types)
+----
+bo	BOOLEAN
+si	SMALLINT
+i	INTEGER
+bi	BIGINT
+d	DECIMAL(10,2)
+f	FLOAT
+db	DOUBLE
+v	VARCHAR
+dt	DATE
+ts	TIMESTAMP
+u	UUID
+bl	BLOB
+
+statement ok
+INSERT INTO s.main.slt_types VALUES (true, 1, 2, 3, 4.25, 0.5, 1.5, 'x', DATE '2026-01-02', TIMESTAMP '2026-01-02 03:04:05', '00000000-0000-0000-0000-000000000001', '\x01\x02'::BLOB), (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+
+query TIIIIIIIIIIT
+SELECT * FROM s.main.slt_types ORDER BY i NULLS LAST
+----
+true	1	2	3	4.25	0.5	1.5	x	2026-01-02	2026-01-02 03:04:05	00000000-0000-0000-0000-000000000001	\x01\x02
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# a blob literal in a pushed down filter
+query I
+SELECT i FROM s.main.slt_types WHERE bl = '\x01\x02'::BLOB
+----
+2
+
+query I
+SELECT octet_length(bl) FROM slackerdb_query('s', 'SELECT bl FROM slt_types WHERE bl IS NOT NULL')
+----
+2
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE slt_types')
+
+statement ok
+DETACH s

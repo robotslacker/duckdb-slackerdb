@@ -1,0 +1,39 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// postgres_text_reader.hpp
+//
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "postgres_result_reader.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "postgres_connection.hpp"
+#include "postgres_result.hpp"
+
+namespace duckdb {
+
+struct PostgresTextReader : public PostgresResultReader {
+	explicit PostgresTextReader(ClientContext &context, PostgresConnection &con, const vector<column_t> &column_ids,
+	                            const PostgresBindData &bind_data,
+	                            optional_ptr<PostgresPreparedStatement> prepared_statement = nullptr);
+	~PostgresTextReader() override;
+
+public:
+	void BeginCopy(ClientContext &context, const string &sql) override;
+	PostgresReadResult Read(DataChunk &result) override;
+
+private:
+	void ConvertVector(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
+	void ConvertList(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
+	void ConvertStruct(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
+	void ConvertCTID(Vector &source, Vector &target, idx_t count);
+	void ConvertBlob(Vector &source, Vector &target, idx_t count);
+
+private:
+	DataChunk scan_chunk;
+};
+
+} // namespace duckdb

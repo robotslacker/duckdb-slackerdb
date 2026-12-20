@@ -1,0 +1,54 @@
+# name: test/sql/slackerdb/update_types.test
+# description: UPDATE through the rowid of every common type: the new values reach slackerdb through a text COPY
+# group: [slackerdb]
+
+require slackerdb
+
+require-env SLACKERDB_TEST_DSN
+
+statement ok
+SET slackerdb_enable_remote_pushdown = false
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS r (TYPE slackerdb)
+
+statement ok
+CALL slackerdb_execute('r', 'DROP TABLE IF EXISTS slt_upd_types')
+
+statement ok
+CALL slackerdb_execute('r', 'CREATE TABLE slt_upd_types(id INTEGER, bo BOOLEAN, bi BIGINT, d DECIMAL(10,2), db DOUBLE, v VARCHAR, dt DATE, ts TIMESTAMP, u UUID, bl BLOB)')
+
+statement ok
+CALL slackerdb_clear_cache()
+
+statement ok
+INSERT INTO r.main.slt_upd_types VALUES (1, false, 0, 0, 0, '', DATE '2000-01-01', TIMESTAMP '2000-01-01 00:00:00', '00000000-0000-0000-0000-000000000000', ''::BLOB), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+
+query I
+UPDATE r.main.slt_upd_types SET bo = true, bi = -9223372036854775807, d = -12345678.91, db = 0.25, v = 'tab	quote'' back\slash', dt = DATE '2026-12-20', ts = TIMESTAMP '2026-12-20 01:02:03.456789', u = '11111111-2222-3333-4444-555555555555', bl = '\x00\xFF'::BLOB WHERE id = 1
+----
+1
+
+query I
+UPDATE r.main.slt_upd_types SET v = NULL, bl = NULL WHERE id = 1 AND false
+----
+0
+
+query TTTTTTTTT
+SELECT bo, bi, d, db, replace(v, chr(9), '<TAB>'), dt, ts, u, hex(bl) FROM r.main.slt_upd_types WHERE id = 1
+----
+true	-9223372036854775807	-12345678.91	0.25	tab<TAB>quote' back\slash	2026-12-20	2026-12-20 01:02:03.456789	11111111-2222-3333-4444-555555555555	00FF
+
+# NULL in, NULL out
+query I
+UPDATE r.main.slt_upd_types SET v = 'set', bi = NULL WHERE id = 2
+----
+1
+
+query TT
+SELECT v, bi FROM r.main.slt_upd_types WHERE id = 2
+----
+set	NULL
+
+statement ok
+CALL slackerdb_execute('r', 'DROP TABLE slt_upd_types')

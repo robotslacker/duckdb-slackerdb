@@ -1,0 +1,41 @@
+# name: test/sql/slackerdb/copy.test
+# description: COPY into and out of a slackerdb table, COPY FROM DATABASE
+# group: [slackerdb]
+
+require slackerdb
+
+require-env SLACKERDB_TEST_DSN
+
+statement ok
+ATTACH '{SLACKERDB_TEST_DSN}' AS s (TYPE slackerdb)
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE IF EXISTS slt_copy')
+
+statement ok
+CALL slackerdb_execute('s', 'CREATE TABLE slt_copy(id INTEGER, v VARCHAR)')
+
+statement ok
+CALL slackerdb_clear_cache()
+
+statement ok
+COPY (SELECT i AS id, 'v' || i AS v FROM range(1000) t(i)) TO '{TEST_DIR}/slt_copy_in.csv' (HEADER)
+
+statement ok
+COPY s.main.slt_copy FROM '{TEST_DIR}/slt_copy_in.csv' (HEADER)
+
+query II
+SELECT count(*), sum(id) FROM s.main.slt_copy
+----
+1000	499500
+
+statement ok
+COPY s.main.slt_copy TO '{TEST_DIR}/slt_copy_out.csv' (HEADER)
+
+query II
+SELECT count(*), sum(id) FROM read_csv('{TEST_DIR}/slt_copy_out.csv')
+----
+1000	499500
+
+statement ok
+CALL slackerdb_execute('s', 'DROP TABLE slt_copy')

@@ -1,0 +1,13 @@
+build
+cmake-build-debug
+/.idea
+.DS_Store
+/.vscode
+/.cache
+/.local
+duckdb_unittest_tempdir
+.envrc
+docker-compose.yml
+/AGENTS.md
+/CLAUDE.md
+.cache/
