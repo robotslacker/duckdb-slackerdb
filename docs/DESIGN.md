@@ -162,8 +162,7 @@ duckdb-slackerdb/
 └── .github/workflows/
     ├── build-{linux-amd64,linux-arm64,osx-arm64,windows-amd64}.yml  # 各平台手动触发
     ├── build.yml / validate.yml   # 被调用的公共流程
-    ├── debug-build.yml            # 手动触发：RelWithDebInfo
-    └── e2e.yml                    # 第二期
+    └── debug-build.yml            # 手动触发：RelWithDebInfo
 ```
 
 ### 5.3 CI（参照 moraine `slackerdb` 分支的 fork-* 系列）
@@ -188,7 +187,7 @@ duckdb-slackerdb/
 
 **debug-build.yml**：照搬 moraine 的结构（手动触发，`make reldebug`，上传带符号的扩展），删掉 Rust 相关步骤。
 
-**e2e（第二期）**：在 linux_amd64 上从 gitee 构建并启动 slackerdb dbserver，跑 `test/sql/slackerdb` 回归。同样手动触发。
+**e2e**：~~在 CI 中构建并启动 slackerdb，跑 `test/sql/slackerdb` 回归~~。2026-12-20 决定不做（D7）。回归只在本地连 slackerdb 运行（README「Tests」一节）。CI 的 validate 只验证扩展能加载、注册正确，不连 slackerdb。
 
 **发布**：本期不做。产物没有签名，加载时需要 `duckdb -unsigned` 或 `SET allow_unsigned_extensions=true`。
 
@@ -246,7 +245,7 @@ SLACKERDB_TEST_DSN='host=127.0.0.1 port=4309 dbname=... user=...' make test
 | M2 行标识改造 | C2–C10 | UPDATE/DELETE 可用 |
 | M3 回归 | C11，本地连 slackerdb 全部用例通过 | 测试报告 |
 | M4 CI | build.yml 和 debug-build.yml，手动触发后能出多平台产物 | Actions 运行链接 |
-| M5（第二期） | e2e.yml，CI 中自动起 slackerdb 回归 | |
+| ~~M5~~ | ~~e2e.yml，CI 中自动起 slackerdb 回归~~ | 取消（D7） |
 
 ---
 
@@ -260,6 +259,7 @@ SLACKERDB_TEST_DSN='host=127.0.0.1 port=4309 dbname=... user=...' make test
 | D4 | 编译平台 | linux_amd64、linux_arm64、osx_arm64、windows_amd64 |
 | D5 | 修改 slackerdb | 允许。需要的服务端修复直接在 slackerdb 仓库里做 |
 | D6 | CI 形态 | 参照 moraine `slackerdb` 分支：每个平台一个手动触发的 workflow，共用 `build.yml` 和 `validate.yml`（§5.3） |
+| D7 | e2e | 不做 CI 中起 slackerdb 的回归；回归在本地连 slackerdb 运行（2026-12-20） |
 
 ---
 
@@ -305,4 +305,5 @@ S2 遗留：`pg_type_raw` 里为 1.x 补的几行（oid 13/14/19/25）在 2.0 �
 | M1 分叉与改名 | 完成。本地 macOS arm64 编译通过 |
 | M2 行标识改造 | 完成 |
 | M3 回归 | `test/sql/slackerdb/` 共 6 个文件、145 个断言，连本地 slackerdb 全部通过。并发用例（R2）和 DuckLake 存储用例（R4）还没写 |
-| M4 CI | workflow 已写好，**还没在 GitHub 上跑过**。`scripts/smoke.sql` 已在本地验证；`validate-artifact.sh` 下载官方 CLI 的那一段需要版本为 v2.0.1 的产物，只能在 CI 上验证 |
+| M4 CI | 完成。2026-12-20 四个平台首次手动触发全部通过：构建和 validate 都成功（run 50650615987 linux_amd64、50650620948 linux_arm64、50650624457 osx_arm64、50650627704 windows_amd64） |
+| M5 e2e | 取消（D7） |
